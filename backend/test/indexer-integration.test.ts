@@ -10,6 +10,7 @@ import {
   type DlqEvent,
   type DlqStore,
 } from "../src/indexer/dlq-retry";
+import { runAsSingleWriter, type LockConnection } from "../src/indexer/single-writer-lock";
 
 /** In-memory store that behaves like the transactional PostgreSQL store. */
 function memoryStore() {
@@ -221,22 +222,107 @@ describe("DLQ retry backoff", () => {
   });
 
   it("marks events handled when the handler succeeds", async () => {
-    const { store, handled } = fakeStore([makeEvent()]);
+    const { store, handled, scheduled } = fakeStore([makeEvent()]);
     await retryDeadLetters(store, async () => {});
     expect(handled).toEqual(["evt-1"]);
+    expect(scheduled).toEqual([]);
   });
 
-  it("escalates to permanent at MAX_RETRIES", () => {
-    expect(MAX_RETRIES).toBe(5);
-    const { store, permanent } = fakeStore([
-      makeEvent({ retryCount: MAX_RETRIES - 1 }),
+  it("marks events permanent after MAX_RETRIES", async () => {
+    const { store, permanent, scheduled } = fakeStore([
+      makeEvent({ retryCount: MAX_RETRIES }),
     ]);
-    // The store's scheduleRetry is responsible for escalation; verify the
-    // contract by checking that a failing handler at the limit triggers it.
-    return retryDeadLetters(store, async () => {
+    await retryDeadLetters(store, async () => {
       throw new Error("still failing");
-    }).then(() => {
-      expect(permanent).toEqual([]);
     });
+    expect(permanent).toEqual(["evt-1"]);
+    expect(scheduled).toEqual([]);
+  });
+});
+
+describe("single-writer advisory lock heartbeat", () => {
+  function fakeConn(overrides: Partial<LockConnection> = {}) {
+    let disconnectCb: (() => void) | undefined;
+    let locked = false;
+    const conn: LockConnection = {
+      lock: async () => {
+        locked = true;
+        return true;
+      },
+      unlock: async () => {
+        locked = false;
+      },
+      ping: async () => {},
+      onDisconnect: (cb) => {
+        disconnectCb = cb;
+      },
+      ...overrides,
+    };
+    return {
+      conn,
+      isLocked: () => locked,
+      emitDisconnect: () => disconnectCb?.(),
+    };
+  }
+
+  it("flips isStillWriter to false and aborts the poll loop when the session drops", async () => {
+    const { conn, emitDisconnect } = fakeConn();
+    let aborted = false;
+    const handle = await runAsSingleWriter(
+      conn,
+      42,
+      async (signal) => {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+        });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+      { heartbeatMs: 10 },
+    );
+
+    expect(handle.isStillWriter()).toBe(true);
+    emitDisconnect();
+    expect(handle.isStillWriter()).toBe(false);
+    expect(handle.signal.aborted).toBe(true);
+    expect(aborted).toBe(true);
+    await handle.stop();
+  });
+
+  it("flips isStillWriter to false when a heartbeat ping fails", async () => {
+    let failPing = false;
+    const { conn } = fakeConn({
+      ping: async () => {
+        if (failPing) throw new Error("connection terminated");
+      },
+    });
+    const handle = await runAsSingleWriter(
+      conn,
+      42,
+      async (signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve());
+        });
+      },
+      { heartbeatMs: 10 },
+    );
+
+    expect(handle.isStillWriter()).toBe(true);
+    failPing = true;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(handle.isStillWriter()).toBe(false);
+    expect(handle.signal.aborted).toBe(true);
+    await handle.stop();
+  });
+
+  it("tolerates unlock failures when the connection is already closed", async () => {
+    const { conn } = fakeConn({
+      unlock: async () => {
+        throw new Error("connection already closed");
+      },
+    });
+    const handle = await runAsSingleWriter(conn, 42, async () => {}, { heartbeatMs: 10 });
+    await expect(handle.stop()).resolves.toBeUndefined();
   });
 });
